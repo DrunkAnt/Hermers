@@ -574,6 +574,7 @@ def _build_child_system_prompt(
     role: str = "leaf",
     max_spawn_depth: int = 2,
     child_depth: int = 1,
+    skills_content: Optional[str] = None,
 ) -> str:
     """Build a focused system prompt for a child agent.
 
@@ -582,6 +583,12 @@ def _build_child_system_prompt(
     inspiration/openclaw/src/agents/subagent-system-prompt.ts:63-95).
     The depth note is literal truth (grounded in the passed config) so
     the LLM doesn't confabulate nesting capabilities that don't exist.
+
+    When ``skills_content`` is non-empty, the resolved skill bodies are
+    inserted between CONTEXT and WORKSPACE PATH so the child receives the
+    same procedural guidance a top-level invocation would. Loading is
+    handled by ``_load_skills_for_child`` (mirrors cron's loader) so
+    callers only pass the rendered string.
     """
     parts = [
         "You are a focused subagent working on a specific delegated task.",
@@ -590,6 +597,8 @@ def _build_child_system_prompt(
     ]
     if context and context.strip():
         parts.append(f"\nCONTEXT:\n{context}")
+    if skills_content and skills_content.strip():
+        parts.append(f"\n{skills_content.strip()}")
     if workspace_path and str(workspace_path).strip():
         parts.append(
             "\nWORKSPACE PATH:\n"
@@ -678,6 +687,92 @@ def _strip_blocked_tools(toolsets: List[str]) -> List[str]:
         "code_execution",
     }
     return [t for t in toolsets if t not in blocked_toolset_names]
+
+
+def _load_skills_for_child(skills: Optional[List[str]]) -> Optional[str]:
+    """Resolve a list of skill names into a concatenated prompt block.
+
+    Mirrors ``cron/scheduler.py::_build_job_prompt`` behaviour:
+    - ``skill_view`` returns a JSON envelope; only ``success: true`` entries
+      are inlined, and ``bump_use`` is called so the curator sees usage.
+    - Missing/invalid skills degrade to a "not found and skipped" notice
+      (no exception) so a typo in the caller doesn't kill the delegation.
+    - Returns ``None`` when nothing was requested or everything was skipped
+      with no successful loads — keeps the system-prompt builder branch-free.
+    """
+    if not skills:
+        return None
+    if isinstance(skills, str):
+        skills = [skills]
+    skill_names = [str(name).strip() for name in skills if str(name).strip()]
+    if not skill_names:
+        return None
+
+    try:
+        from tools.skills_tool import skill_view
+    except Exception as exc:
+        logger.debug("delegate_task: skills_tool unavailable, skipping skills load: %s", exc)
+        return None
+    try:
+        from tools.skill_usage import bump_use
+    except Exception:
+        bump_use = None  # type: ignore[assignment]
+
+    parts: List[str] = []
+    skipped: List[str] = []
+    for skill_name in skill_names:
+        try:
+            loaded = json.loads(skill_view(skill_name))
+        except (json.JSONDecodeError, TypeError):
+            logger.warning(
+                "delegate_task: skill '%s' returned invalid JSON, skipping",
+                skill_name,
+            )
+            skipped.append(skill_name)
+            continue
+        if not loaded.get("success"):
+            logger.warning(
+                "delegate_task: skill '%s' not found, skipping — %s",
+                skill_name,
+                loaded.get("error") or "no error message",
+            )
+            skipped.append(skill_name)
+            continue
+
+        if bump_use is not None:
+            try:
+                bump_use(skill_name)
+            except Exception:
+                logger.debug(
+                    "delegate_task: failed to bump skill usage for '%s'",
+                    skill_name,
+                    exc_info=True,
+                )
+
+        content = str(loaded.get("content") or "").strip()
+        if parts:
+            parts.append("")
+        parts.extend(
+            [
+                f'[IMPORTANT: The parent agent has invoked the "{skill_name}" skill for this delegated task — follow its instructions. The full skill content is loaded below.]',
+                "",
+                content,
+            ]
+        )
+
+    if skipped:
+        notice = (
+            f"[IMPORTANT: The following skill(s) were requested for this subagent but could not be found "
+            f"and were skipped: {', '.join(skipped)}. "
+            f"Mention this briefly in your final summary so the parent is aware.]"
+        )
+        parts.insert(0, notice)
+        if len(parts) > 1:
+            parts.insert(1, "")
+
+    if not parts:
+        return None
+    return "\n".join(parts)
 
 
 def _build_child_progress_callback(
@@ -888,6 +983,9 @@ def _build_child_agent(
     # 'leaf' (default) cannot; 'orchestrator' retains the delegation
     # toolset subject to depth/kill-switch bounds applied below.
     role: str = "leaf",
+    # Optional list of skill names to inline into the child's system
+    # prompt (mirrors cron's skills= field). None means "no skills".
+    skills: Optional[List[str]] = None,
 ):
     """
     Build a child AIAgent on the main thread (thread-safe construction).
@@ -968,6 +1066,7 @@ def _build_child_agent(
         child_toolsets.append("delegation")
 
     workspace_hint = _resolve_workspace_hint(parent_agent)
+    skills_content = _load_skills_for_child(skills)
     child_prompt = _build_child_system_prompt(
         goal,
         context,
@@ -975,6 +1074,7 @@ def _build_child_agent(
         role=effective_role,
         max_spawn_depth=max_spawn,
         child_depth=child_depth,
+        skills_content=skills_content,
     )
     # Extract parent's API key so subagents inherit auth (e.g. Nous Portal).
     parent_api_key = getattr(parent_agent, "api_key", None)
@@ -1924,19 +2024,25 @@ def delegate_task(
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
+    skills: Optional[List[str]] = None,
     parent_agent=None,
 ) -> str:
     """
     Spawn one or more child agents to handle delegated tasks.
 
     Supports two modes:
-      - Single: provide goal (+ optional context, toolsets, role)
-      - Batch:  provide tasks array [{goal, context, toolsets, role}, ...]
+      - Single: provide goal (+ optional context, toolsets, role, skills)
+      - Batch:  provide tasks array [{goal, context, toolsets, role, skills}, ...]
 
     The 'role' parameter controls whether a child can further delegate:
     'leaf' (default) cannot; 'orchestrator' retains the delegation
     toolset and can spawn its own workers, bounded by
     delegation.max_spawn_depth.  Per-task role beats the top-level one.
+
+    The 'skills' parameter inlines one or more SKILL.md bodies into the
+    child's system prompt — same loader semantics as cron jobs. Per-task
+    skills override the top-level list. Missing skills degrade gracefully
+    with a "skipped" notice rather than raising.
 
     Returns JSON with results array, one entry per task.
     """
@@ -2017,7 +2123,7 @@ def delegate_task(
         task_list = tasks
     elif goal and isinstance(goal, str) and goal.strip():
         task_list = [
-            {"goal": goal, "context": context, "toolsets": toolsets, "role": top_role}
+            {"goal": goal, "context": context, "toolsets": toolsets, "role": top_role, "skills": skills}
         ]
     else:
         return tool_error("Provide either 'goal' (single task) or 'tasks' (batch).")
@@ -2080,6 +2186,7 @@ def delegate_task(
                     else (acp_args if acp_args is not None else creds.get("args"))
                 ),
                 role=effective_role,
+                skills=t.get("skills") if t.get("skills") is not None else skills,
             )
             # Override with correct parent tool names (before child construction mutated global)
             child._delegate_saved_tool_names = _parent_tool_names
@@ -2703,6 +2810,18 @@ DELEGATE_TASK_SCHEMA = {
                     "['terminal', 'file', 'web'] for full-stack tasks."
                 ),
             },
+            "skills": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Optional skill names to inline into the subagent's system prompt "
+                    "(same loader as cron jobs). Use this when a task needs procedural "
+                    "guidance the subagent wouldn't otherwise see — e.g. ['chinese-company-research'] "
+                    "to make a research subagent follow the user's preferred web-search playbook. "
+                    "Per-task skills (tasks[i].skills) override this default. Missing skills "
+                    "degrade gracefully with a 'skipped' notice."
+                ),
+            },
             "tasks": {
                 "type": "array",
                 "items": {
@@ -2717,6 +2836,15 @@ DELEGATE_TASK_SCHEMA = {
                             "type": "array",
                             "items": {"type": "string"},
                             "description": f"Toolsets for this specific task. Available: {_TOOLSET_LIST_STR}. Use 'web' for network access, 'terminal' for shell, 'browser' for web interaction.",
+                        },
+                        "skills": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Per-task skills to inline into this subagent's system prompt "
+                                "(overrides the top-level skills list for this task only). "
+                                "Same loader semantics as cron jobs — see top-level 'skills'."
+                            ),
                         },
                         "acp_command": {
                             "type": "string",
@@ -2793,6 +2921,7 @@ registry.register(
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
         role=args.get("role"),
+        skills=args.get("skills"),
         parent_agent=kw.get("parent_agent"),
     ),
     check_fn=check_delegate_requirements,
